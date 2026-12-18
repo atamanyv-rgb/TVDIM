@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">StreamCast TV</string>
+    <string name="subtitle">Плеєр телебачення для Android та Smart TV</string>
+    <string name="hint_portal_url">Посилання порталу або M3U (https://IP:3005/?watch=…)</string>
+    <string name="hint_server_url">Або адреса сервера (https://IP:3005)</string>
+    <string name="hint_username">Логін або Токен клієнта</string>
+    <string name="hint_password">Пароль (необовʼязково, якщо вказано токен)</string>
+    <string name="allow_self_signed">Довіряти вбудованому HTTPS-сертифікату сервера</string>
+    <string name="btn_connect">Підключити та дивитися ТБ</string>
+</resources>
