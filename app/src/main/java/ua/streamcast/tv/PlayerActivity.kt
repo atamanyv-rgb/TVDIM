@@ -22,9 +22,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -44,8 +47,15 @@ class PlayerActivity : AppCompatActivity() {
             osdBar.visibility = View.GONE
         }
     }
+    private val stableReadyRunnable = Runnable {
+        retryCount = 0
+        osdError.visibility = View.GONE
+    }
+    private var pendingRetryRunnable: Runnable? = null
 
     private var player: ExoPlayer? = null
+    private var hlsSourceFactory: HlsMediaSource.Factory? = null
+    private var progressiveSourceFactory: ProgressiveMediaSource.Factory? = null
     private lateinit var playerView: PlayerView
     private lateinit var playerBuffering: ProgressBar
     private lateinit var channelDrawer: LinearLayout
@@ -62,6 +72,9 @@ class PlayerActivity : AppCompatActivity() {
     private var categories: List<String> = listOf("Усі")
     private var categoryIndex = 0
     private var activeChannel: TvChannel? = null
+    private val progressiveChannelIds = mutableSetOf<String>()
+    private var retryCount = 0
+    private val maxAutoRetries = 4
     private lateinit var adapter: ChannelAdapter
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -107,6 +120,9 @@ class PlayerActivity : AppCompatActivity() {
                 revealOsd()
             }
         }
+        findViewById<Button>(R.id.btnRetryStream).setOnClickListener {
+            activeChannel?.let { tuneChannel(it) }
+        }
         findViewById<Button>(R.id.btnPrevChannel).setOnClickListener { stepChannel(-1) }
         findViewById<Button>(R.id.btnNextChannel).setOnClickListener { stepChannel(1) }
         findViewById<Button>(R.id.btnToggleDrawer).setOnClickListener {
@@ -122,11 +138,16 @@ class PlayerActivity : AppCompatActivity() {
     private fun initPlayer(allowSelfSigned: Boolean) {
         val okHttpClient = ApiClient.buildOkHttpClient(allowSelfSigned)
         val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
-            .setUserAgent("StreamCastTV-Android/1.0")
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+            .setUserAgent("StreamCastTV-Android/1.1")
+        val retryPolicy = DefaultLoadErrorHandlingPolicy(5)
+
+        hlsSourceFactory = HlsMediaSource.Factory(dataSourceFactory)
+            .setAllowChunklessPreparation(false)
+            .setLoadErrorHandlingPolicy(retryPolicy)
+        progressiveSourceFactory = ProgressiveMediaSource.Factory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(retryPolicy)
 
         player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .also { exo ->
                 playerView.player = exo
@@ -134,16 +155,98 @@ class PlayerActivity : AppCompatActivity() {
                     override fun onPlaybackStateChanged(state: Int) {
                         playerBuffering.visibility =
                             if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                        if (state == Player.STATE_READY) {
+                            osdHandler.removeCallbacks(stableReadyRunnable)
+                            osdHandler.postDelayed(stableReadyRunnable, 5000)
+                        } else {
+                            osdHandler.removeCallbacks(stableReadyRunnable)
+                        }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
+                        osdHandler.removeCallbacks(stableReadyRunnable)
+                        val ch = activeChannel ?: return
+
+                        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                            exo.seekToDefaultPosition()
+                            exo.prepare()
+                            exo.playWhenReady = true
+                            return
+                        }
+
+                        val isManifestError =
+                            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+                                error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
+
+                        if (isManifestError && !progressiveChannelIds.contains(ch.id)) {
+                            progressiveChannelIds.add(ch.id)
+                            playerBuffering.visibility = View.VISIBLE
+                            osdError.visibility = View.GONE
+                            startChannelPlayback(ch, forceProgressive = true)
+                            return
+                        }
+
+                        val httpCode = extractHttpResponseCode(error)
+                        val isRecoverable =
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                                error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                                error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT ||
+                                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                                error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+
+                        if (isRecoverable && retryCount < maxAutoRetries) {
+                            retryCount += 1
+                            val delayMs = when (retryCount) {
+                                1 -> 1500L
+                                2 -> 2500L
+                                3 -> 4000L
+                                else -> 5500L
+                            }
+                            val codeSuffix = if (httpCode != null) " (HTTP $httpCode)" else ""
+                            playerBuffering.visibility = View.VISIBLE
+                            osdError.text = "Відновлення потоку$codeSuffix · спроба $retryCount/$maxAutoRetries…"
+                            osdError.visibility = View.VISIBLE
+                            revealOsd()
+
+                            cancelPendingRetry()
+                            val task = Runnable {
+                                if (activeChannel?.id == ch.id) {
+                                    startChannelPlayback(ch, forceProgressive = progressiveChannelIds.contains(ch.id))
+                                }
+                            }
+                            pendingRetryRunnable = task
+                            osdHandler.postDelayed(task, delayMs)
+                            return
+                        }
+
                         playerBuffering.visibility = View.GONE
-                        osdError.text = "Помилка потоку: ${error.errorCodeName}"
+                        val detail = if (httpCode != null) "HTTP $httpCode (${error.errorCodeName})" else error.errorCodeName
+                        osdError.text = "Помилка потоку: $detail"
                         osdError.visibility = View.VISIBLE
                         revealOsd()
                     }
                 })
             }
+    }
+
+    private fun extractHttpResponseCode(error: Throwable?): Int? {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 10) {
+            if (cur is HttpDataSource.InvalidResponseCodeException) {
+                return cur.responseCode
+            }
+            cur = cur.cause
+            depth += 1
+        }
+        return null
+    }
+
+    private fun cancelPendingRetry() {
+        pendingRetryRunnable?.let { osdHandler.removeCallbacks(it) }
+        pendingRetryRunnable = null
     }
 
     private fun loadPortal(session: SavedSession) {
@@ -199,6 +302,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun tuneChannel(channel: TvChannel) {
+        cancelPendingRetry()
+        osdHandler.removeCallbacks(stableReadyRunnable)
+        retryCount = 0
         activeChannel = channel
         prefs.saveLastChannelId(channel.id)
         adapter.setActiveChannelId(channel.id)
@@ -209,11 +315,31 @@ class PlayerActivity : AppCompatActivity() {
         playerBuffering.visibility = View.VISIBLE
         revealOsd()
 
-        player?.apply {
-            setMediaItem(MediaItem.fromUri(channel.streamUrl))
-            prepare()
-            playWhenReady = true
+        val preferProgressive =
+            progressiveChannelIds.contains(channel.id) || channel.streamUrl.endsWith("/stream")
+        startChannelPlayback(channel, forceProgressive = preferProgressive)
+    }
+
+    private fun startChannelPlayback(channel: TvChannel, forceProgressive: Boolean) {
+        val exo = player ?: return
+        val hlsFactory = hlsSourceFactory ?: return
+        val progFactory = progressiveSourceFactory ?: return
+
+        val mediaUrl = if (forceProgressive && channel.streamUrl.endsWith("/index.m3u8")) {
+            channel.streamUrl.removeSuffix("/index.m3u8") + "/stream"
+        } else {
+            channel.streamUrl
         }
+        val item = MediaItem.fromUri(mediaUrl)
+        val source = if (forceProgressive) {
+            progFactory.createMediaSource(item)
+        } else {
+            hlsFactory.createMediaSource(item)
+        }
+        exo.stop()
+        exo.setMediaSource(source)
+        exo.prepare()
+        exo.playWhenReady = true
     }
 
     private fun stepChannel(delta: Int) {
@@ -308,6 +434,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelPendingRetry()
+        osdHandler.removeCallbacks(stableReadyRunnable)
         osdHandler.removeCallbacks(hideOsdRunnable)
         player?.release()
         player = null

@@ -128,6 +128,18 @@
         </LinearLayout>
 
         <Button
+            android:id="@+id/btnRetryStream"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:layout_marginEnd="6dp"
+            android:backgroundTint="#1E293B"
+            android:focusable="true"
+            android:text="Оновити"
+            android:textAllCaps="false"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp" />
+
+        <Button
             android:id="@+id/btnPrevChannel"
             android:layout_width="wrap_content"
             android:layout_height="40dp"
